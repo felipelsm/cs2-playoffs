@@ -23,7 +23,8 @@ class Worker(QRunnable):
         try:
             res = self.fn(*self.args, progress=self.signals.progress.emit, **self.kwargs)
         except Exception as e:  # noqa: BLE001
-            self.signals.error.emit(f"{e}\n\n{traceback.format_exc(limit=3)}")
+            traceback.print_exc()
+            self.signals.error.emit(str(e) or e.__class__.__name__)
             return
         self.signals.finished.emit(res)
 

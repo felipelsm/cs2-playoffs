@@ -6,5 +6,6 @@ pkgs.mkShell {
       pyside6 numpy pandas requests beautifulsoup4 curl-cffi
     ]))
     pkgs.qt6.qtwayland
+    pkgs.qt6.qtwebengine
   ];
 }

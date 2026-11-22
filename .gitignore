@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Nix
+result
+result-*
+.direnv/
+
+# App cache (normally in ~/.cache/cs2sim, but just in case)
+cache/
+*.cache
+
+# Exports
+*.csv
+
+# Editors / IDEs
+.vscode/
+.idea/
+*.swp
+*~
+
+# OS
+.DS_Store
+Thumbs.db

@@ -97,10 +97,13 @@ class Session:
         self.ref_date: dt.date | None = None
         self.hltv_status = "not used"
         self.last_result: MCResult | None = None
+        self.live_data: VRSData | None = None
+        self.actual = None            # evaluate.Actual for past events
+        self.format_known = True
 
     # ------------------------------------------------------------------ load
     def load(self, progress=None):
-        self.data = VRSData.load()
+        self.data = self.live_data = VRSData.load()
         try:
             w = auto_weights(progress=(lambda d, t: progress((d, t))) if progress else None)
         except Exception as e:  # noqa: BLE001
@@ -305,6 +308,31 @@ class Session:
             if self.fill_pending(mode):
                 break
         self.walk()
+
+    def fill_actual(self) -> int:
+        """Pick the real winners (past events) as long as our pairings match reality."""
+        if not self.actual:
+            return 0
+        used, filled = set(), 0
+        for _ in range(200):
+            matches, done, _, _ = self.walk()
+            pending = [m for m in matches if m["winner"] is None]
+            if done or not pending:
+                break
+            progress = False
+            for m in pending:
+                pair = {m["a"], m["b"]}
+                for i, r in enumerate(self.actual.matches):
+                    if i not in used and {r.team1, r.team2} == pair:
+                        used.add(i)
+                        self.picks[m["key"]] = r.winner
+                        filled += 1
+                        progress = True
+                        break
+            if not progress or any(m["key"] not in self.picks for m in pending):
+                break
+        self.walk()
+        return filled
 
     def undo_round(self):
         matches, *_ = self.walk()

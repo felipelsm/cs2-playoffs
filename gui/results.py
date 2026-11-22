@@ -231,3 +231,84 @@ class ResultsPanel(QTabWidget):
             items = [(k, v) for k, v in bd.items() if k != "Team"]
             fill_table(self.param_tbl, pd.DataFrame({"Parameter": [k for k, _ in items],
                                                      "Value": [str(v) for _, v in items]}), [])
+
+
+# =============================================================================
+# Accuracy tab (past events)
+# =============================================================================
+class AccuracyTab(QWidget):
+    def __init__(self):
+        super().__init__()
+        v = QVBoxLayout(self)
+        self.head = QLabel("")
+        self.head.setObjectName("colTitle")
+        self.head.setWordWrap(True)
+        v.addWidget(self.head)
+        grid = QGridLayout()
+        self.cards = {}
+        for i, (k, label) in enumerate([("quality", "Quality score"), ("match", "Match score"),
+                                        ("vrs", "VRS-only"), ("acc", "Favorite won"),
+                                        ("place", "Placement score"), ("champ", "Champion odds")]):
+            t = QLabel(label); t.setObjectName("muted")
+            val = QLabel("-"); val.setObjectName("h1")
+            grid.addWidget(t, 0, i); grid.addWidget(val, 1, i)
+            self.cards[k] = val
+        v.addLayout(grid)
+        self.note = QLabel("")
+        self.note.setObjectName("muted")
+        self.note.setWordWrap(True)
+        v.addWidget(self.note)
+        l1 = QLabel("Final placements: predicted vs real"); l1.setObjectName("colTitle")
+        v.addWidget(l1)
+        self.place_tbl = make_table()
+        v.addWidget(self.place_tbl, 1)
+        l2 = QLabel("Every match: chance the model gave the real winner"); l2.setObjectName("colTitle")
+        v.addWidget(l2)
+        self.match_tbl = make_table()
+        v.addWidget(self.match_tbl, 1)
+
+    def set_eval(self, ev):
+        f = lambda x, s="{:.1f}": "-" if x is None else s.format(x)  # noqa: E731
+        self.head.setText(f"{ev.name}  ·  format: {ev.fmt}")
+        self.cards["quality"].setText(f(ev.quality))
+        self.cards["match"].setText(f(ev.model.get("match_score")))
+        self.cards["vrs"].setText(f(ev.vrs_only.get("match_score")))
+        acc = ev.model.get("accuracy")
+        self.cards["acc"].setText(f(None if acc is None else 100 * acc, "{:.0f}%"))
+        self.cards["place"].setText(f(ev.place.get("placement_score")))
+        cp = ev.place.get("champion_prob")
+        self.cards["champ"].setText(
+            "-" if cp is None else f"{100 * cp:.1f}% (#{ev.place.get('champion_pred_rank')})")
+        bits = [f"{ev.model.get('matches', 0)} matches",
+                f"Brier {f(ev.model.get('brier'), '{:.3f}')} (coin flip 0.250, VRS-only {f(ev.vrs_only.get('brier'), '{:.3f}')})",
+                f"log-loss {f(ev.model.get('logloss'), '{:.3f}')}"]
+        if ev.place:
+            bits.append(f"placement error {ev.place.get('mae_places', 0):.1f} places on average")
+        self.note.setText("  ·  ".join(bits) + ("\n" + "\n".join(ev.notes) if ev.notes else "")
+                          + "\nMatch score: 0 = coin flip, 100 = perfect. Placement score = 100 × rank correlation.")
+        if not ev.placements.empty:
+            fill_table(self.place_tbl, ev.placements.drop(columns=["Actual (mid)"]),
+                       ["Model chance of actual place", "Model chance to win"])
+        else:
+            self.place_tbl.setRowCount(0)
+        if not ev.matches.empty:
+            fill_table(self.match_tbl, ev.matches, ["Model p(winner)", "VRS-only p(winner)"])
+        else:
+            self.match_tbl.setRowCount(0)
+
+
+def _set_eval(self, ev):
+    if not hasattr(self, "acc_tab"):
+        self.acc_tab = AccuracyTab()
+    if self.indexOf(self.acc_tab) < 0:
+        self.addTab(self.acc_tab, "Accuracy")
+    self.acc_tab.set_eval(ev)
+
+
+def _clear_eval(self):
+    if hasattr(self, "acc_tab") and self.indexOf(self.acc_tab) >= 0:
+        self.removeTab(self.indexOf(self.acc_tab))
+
+
+ResultsPanel.set_eval = _set_eval
+ResultsPanel.clear_eval = _clear_eval

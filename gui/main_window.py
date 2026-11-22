@@ -19,6 +19,9 @@ from . import workers
 from .bracket import StageView, stage_kind, total_rounds
 from .dialogs import TeamsDialog, ModelDialog
 from .results import ResultsPanel
+from .browse import BrowseDialog, BacktestDialog
+from . import web_fetch
+from core import evaluate
 
 LIVE_SIMS = 2000
 HELP = """<b>How it works</b><br><br>
@@ -44,7 +47,9 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("CS2 Tournament Simulator")
         self.resize(1560, 920)
         self.s = Session()
+        self.live_s = self.s
         self._jobs = set()
+        self._bt_dialog = None
         self._mc_token = 0
         self._busy = False
         self._last_pending = None
@@ -60,8 +65,12 @@ class MainWindow(QMainWindow):
         self.tour = QComboBox(); self.tour.setMinimumWidth(380)
         self.tour.activated.connect(self._tour_chosen)
         r1.addWidget(QLabel("Tournament")); r1.addWidget(self.tour)
-        self.btn_hltv = QPushButton("Fetch HLTV events"); self.btn_hltv.clicked.connect(self._fetch_events)
+        self.btn_hltv = QPushButton("Tournaments…"); self.btn_hltv.clicked.connect(self._browse)
+        self.btn_hltv.setToolTip("Upcoming and past events from HLTV")
         r1.addWidget(self.btn_hltv)
+        self.btn_bt = QPushButton("Backtest…"); self.btn_bt.clicked.connect(lambda: self._open_backtest(None))
+        self.btn_bt.setToolTip("Run past events and score how accurate the predictions were")
+        r1.addWidget(self.btn_bt)
         self.btn_teams = QPushButton("Format && teams…"); self.btn_teams.clicked.connect(self._edit_teams)
         r1.addWidget(self.btn_teams)
         self.btn_model = QPushButton("Model && chaos…"); self.btn_model.clicked.connect(self._edit_model)
@@ -81,6 +90,11 @@ class MainWindow(QMainWindow):
                         ("Undo round", self._undo),
                         ("Clear picks", self._clear)):
             b = QPushButton(txt); b.clicked.connect(fn); r2.addWidget(b)
+        self.btn_actual = QPushButton("Actual results")
+        self.btn_actual.setToolTip("Fill the bracket with what really happened")
+        self.btn_actual.clicked.connect(self._fill_actual)
+        self.btn_actual.setVisible(False)
+        r2.addWidget(self.btn_actual)
         self.pick_lbl = QLabel(""); self.pick_lbl.setObjectName("muted")
         r2.addWidget(self.pick_lbl)
         r2.addStretch(1)
@@ -120,11 +134,12 @@ class MainWindow(QMainWindow):
         self.mc_timer = QTimer(self); self.mc_timer.setSingleShot(True)
         self.mc_timer.timeout.connect(lambda: self._run_mc(LIVE_SIMS, live=True))
 
+        self.web_status = web_fetch.install(self)
         self._set_busy(True, "Loading VRS standings and auto-calibrating the model…")
         self._job(self.s.load, on_done=self._loaded, on_progress=self._progress_counts)
 
     # ================================================================ helpers
-    def _job(self, fn, *a, on_done=None, on_progress=None, **kw):
+    def _job(self, fn, *a, on_done=None, on_progress=None, on_error=None, **kw):
         holder = {}
 
         def done(res):
@@ -135,7 +150,12 @@ class MainWindow(QMainWindow):
         def err(msg):
             self._jobs.discard(holder.get("w"))
             self._set_busy(False)
-            QMessageBox.warning(self, "Something went wrong", msg)
+            short = msg.split("\n")[0]
+            self.statusBar().showMessage(short)
+            if on_error:
+                on_error(short)
+            else:
+                QMessageBox.warning(self, "Couldn't finish that", short)
 
         w = workers.start(fn, *a, on_done=done, on_error=err, on_progress=on_progress, **kw)
         holder["w"] = w
@@ -197,6 +217,9 @@ class MainWindow(QMainWindow):
 
     def _hltv_done(self, res):
         payload, status = res
+        if self.s is not self.live_s:
+            self.live_s.apply_hltv(payload, status)
+            return
         if set(payload.get("matches", {}) if payload else {}) - set(self.s.cfg.all_teams()):
             return  # tournament changed meanwhile
         self.s.apply_hltv(payload, status)
@@ -204,32 +227,98 @@ class MainWindow(QMainWindow):
         self.refresh()
 
     # ============================================================= tournament
+    def _use_live(self):
+        if self.s is not self.live_s:
+            self.live_s.weights = Weights.from_dict(self.s.weights.as_dict())
+            self.live_s.pair_rules_named = list(self.s.pair_rules_named)
+            self.s = self.live_s
+        self.btn_actual.setVisible(False)
+        self.results.clear_eval()
+
     def _tour_chosen(self, i):
         kind, val = self.tour.itemData(i) or (None, None)
         if kind == "preset":
+            self._use_live()
             self.s.set_preset(val)
             self._after_config()
         elif kind == "custom":
+            self._use_live()
             self._edit_teams(new=True)
-        elif kind == "hltv":
-            ev = self._hltv_events[val]
+        elif kind == "event":
+            self._open_event(val)
+
+    def _browse(self):
+        if not self.s.data:
+            return
+        dlg = BrowseDialog(self._job, self)
+        dlg.chosen.connect(self._open_event)
+        dlg.backtest_requested.connect(self._open_backtest)
+        dlg.exec()
+
+    def _remember_event(self, ev):
+        for i in range(self.tour.count()):
+            d = self.tour.itemData(i)
+            if d and d[0] == "event" and d[1].id == ev.id:
+                self.tour.setCurrentIndex(i)
+                return
+        tag = "past" if ev.past else "HLTV"
+        self.tour.addItem(f"{tag} · {ev.name} · {ev.start or '?'}", ("event", ev))
+        self.tour.setCurrentIndex(self.tour.count() - 1)
+
+    def _open_event(self, ev):
+        self._remember_event(ev)
+        if ev.past:
+            self._set_busy(True, f"Loading {ev.name} (teams, results, VRS snapshot before it)…")
+            self._job(evaluate.prepare_past_session, Session, self.s.weights, ev,
+                      on_done=self._past_loaded, on_progress=lambda m: self.statusBar().showMessage(str(m)))
+        else:
+            self._use_live()
             self.statusBar().showMessage(f"Reading teams for {ev.name}…")
             self._job(hltv.event_teams, ev, on_done=lambda teams, ev=ev: self._hltv_event_loaded(ev, teams))
 
-    def _fetch_events(self):
-        self.statusBar().showMessage("Fetching upcoming events from HLTV…")
-        self._job(lambda progress=None: hltv.upcoming_events(), on_done=self._events_loaded)
+    def _past_loaded(self, ps):
+        ps.pair_rules_named = list(self.s.pair_rules_named)
+        ps.hltv_status = f"past event, rated with the VRS snapshot of {ps.data.date}"
+        self.s = ps
+        self.title.setText(f"{ps.cfg.name} (past)")
+        self.btn_actual.setVisible(True)
+        self.results.clear_eval()
+        self._set_busy(False)
+        self._rebuild_tabs()
+        self.refresh()
+        msg = []
+        if not ps.format_known:
+            msg.append("I couldn't recognize this event's format from its results, so the bracket uses a guess. "
+                       "Match-by-match accuracy still works; pick the real format in Format & teams for placements.")
+        if ps.actual and ps.actual.unmatched:
+            msg.append("Not in VRS (rated at the bottom): " + ", ".join(ps.actual.unmatched))
+        if msg:
+            QMessageBox.information(self, ps.cfg.name, "\n\n".join(msg))
 
-    def _events_loaded(self, events):
-        self._hltv_events = events
-        # drop old HLTV entries
-        for i in reversed(range(self.tour.count())):
-            if (self.tour.itemData(i) or ("",))[0] == "hltv":
-                self.tour.removeItem(i)
-        for j, e in enumerate(events):
-            star = "★ " if e.featured else ""
-            self.tour.addItem(f"HLTV · {star}{e.name} · {e.start or '?'} {e.prize}", ("hltv", j))
-        self.statusBar().showMessage(f"{len(events)} upcoming events loaded from HLTV. Pick one in the Tournament box.")
+    def _fill_actual(self):
+        n = self.s.fill_actual()
+        self.refresh()
+        self.statusBar().showMessage(
+            f"Filled {n} real results. Picks stop where the real pairings differ from this format/seeding.", 8000)
+
+    def _open_backtest(self, events):
+        dlg = BacktestDialog(self._job, self._start_backtest, events, self)
+        dlg.setModal(False)
+        dlg.show()
+        self._bt_dialog = dlg
+
+    def _start_backtest(self, events_fn, sims, on_progress, on_done):
+        weights = Weights.from_dict(self.s.weights.as_dict())
+
+        def job(progress=None):
+            progress("Finding events on HLTV…")
+            evs = events_fn()
+            if not evs:
+                raise RuntimeError("No past events matched those filters.")
+            return evaluate.backtest(Session, weights, evs, n_sims=sims, progress=progress)
+
+        self._job(job, on_done=on_done, on_progress=on_progress,
+                  on_error=lambda m: on_progress(f"Stopped: {m}"))
 
     def _hltv_event_loaded(self, ev, teams):
         if not teams:
@@ -304,11 +393,14 @@ class MainWindow(QMainWindow):
             if kind == "elim":
                 n = 8 if cfg.fmt.startswith("Valve Major") else (
                     len(cfg.teams) if st == "Bracket" else len(cfg.teams) // 2)
+            elif kind == "swiss":
+                n = 16 if cfg.fmt.startswith("Valve Major") else len(cfg.teams)
             else:
-                n = 16
+                n = len(cfg.teams)
             recs = {t: r for (s_, t), r in records.items() if s_ == st}
             scroll = (view.horizontalScrollBar().value(), view.verticalScrollBar().value())
-            view.render(sm, kind, total_rounds(kind, n, cfg.wins), recs, cfg.wins, group_of)
+            view.render(sm, kind, total_rounds(kind, n, cfg.wins), recs, cfg.wins, group_of,
+                        n_teams=n, bo_mode=cfg.bo_mode if not cfg.fmt.startswith("Valve Major") else "valve")
             view.horizontalScrollBar().setValue(scroll[0]); view.verticalScrollBar().setValue(scroll[1])
 
         pending = next((m["stage"] for m in matches if m["winner"] is None), None)
@@ -378,9 +470,24 @@ class MainWindow(QMainWindow):
             cur = self.tabs.currentWidget()
             if isinstance(cur, StageView):
                 self.results.show_stage(cur.stage)
+            if self.s.actual is not None:
+                self._evaluate(res)
             self.statusBar().showMessage(
                 f"{res.n_sims:,} simulations in {res.seconds:.1f}s"
                 + (f" · {len(self.s.picks)} picks locked" if self.lock.isChecked() and self.s.picks else ""), 6000)
 
         self._job(job, on_done=done, on_progress=lambda p, token=token:
                   self.prog.setValue(p) if token == self._mc_token else None)
+
+    def _evaluate(self, res):
+        """Accuracy is always judged on a run WITHOUT picks (the real pre-event prediction)."""
+        s = self.s
+        if self.lock.isChecked() and s.picks:
+            args = s.mc_args(max(2000, res.n_sims), lock_picks=False)
+
+            def job(progress=None):
+                return run_monte_carlo(**args)
+
+            self._job(job, on_done=lambda r, s=s: s is self.s and self.results.set_eval(evaluate.evaluate(s, r, s.actual)))
+        else:
+            self.results.set_eval(evaluate.evaluate(s, res, s.actual))

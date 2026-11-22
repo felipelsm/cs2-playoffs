@@ -95,7 +95,7 @@ def list_snapshot_dates(max_count: int = 6, today: dt.date | None = None) -> lis
 
     today = today or dt.date.today()
     dates: set[str] = set()
-    for year in (today.year, today.year - 1):
+    for year in range(today.year, 2023, -1):
         try:
             r = _session.get(f"{API}/live/{year}", timeout=15)
             if r.status_code == 200:
@@ -149,6 +149,16 @@ _DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 def _cells(line: str) -> list[str]:
     return [c.strip() for c in line.strip().strip("|").split("|")]
+
+
+def snapshot_for(date: dt.date) -> str:
+    """Latest VRS snapshot published on or before `date` (no peeking at results)."""
+    months_back = max(6, (dt.date.today().year - date.year) * 12 + dt.date.today().month - date.month + 3)
+    dates = list_snapshot_dates(months_back)
+    ok = [d for d in dates if dt.datetime.strptime(d, "%Y_%m_%d").date() <= date]
+    if not ok:
+        raise RuntimeError(f"No VRS snapshot exists before {date} (Valve's data starts in 2024).")
+    return max(ok)
 
 
 def parse_standings(md: str) -> list[Team]:

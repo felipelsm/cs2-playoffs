@@ -23,7 +23,7 @@ The first launch downloads the VRS data and back-tests the model (about 10-60 s)
 
 ## Using it
 
-1. **Tournament box**: pick a preset (PGL Major Singapore 2026 is built in), click **Fetch HLTV events** to load upcoming events, or choose **Custom…**.
+1. **Tournament box**: pick a preset (PGL Major Singapore 2026 is built in) or **Custom…**. Click **Tournaments…** to browse upcoming events and search past ones on HLTV.
 2. **Bracket tabs** (one per stage): click a team to make it win, click again to clear. The next round's pairings appear once a round is fully picked, using the real rules. Orange border = not picked yet.
 3. **Favorites win round / Random round / Random rest / Undo round / Clear picks** fill or reset picks quickly.
 4. **Right panel** updates live after every pick (2,000 sims). Hit **Run Monte Carlo** for a bigger run.
@@ -32,6 +32,25 @@ The first launch downloads the VRS data and back-tests the model (about 10-60 s)
    - *Team*: everything for one team, plus its auto parameters. Double-click a team in any table to jump here.
 5. **Format & teams…**: change format, add/remove teams, reorder seeds (default is VRS order, Valve's rule).
 6. **Model & chaos…**: see every team's auto parameters, add manual adjustments, override weights, set temperatures, add matchup rules ("A always beats B" or a custom temperature for one matchup).
+
+## Past tournaments and accuracy
+
+- **Tournaments… → Past**: search HLTV's archive by date, type and prize. Opening a past event rates every team with the VRS snapshot from *before* the event started, so the prediction can't peek at the results.
+- **Actual results** (button next to the picks buttons): fills the bracket with what really happened, as far as the real pairings match the format.
+- **Accuracy tab** (right panel, after a Monte Carlo run): predicted vs real final placings, the chance the model gave every real winner, and the scores below. It always uses a run without your picks, so it judges the real pre-event prediction.
+- **Backtest…**: runs the last X past events (or the events from your archive search) and scores the model overall. It's compared against "VRS points only" so you can see if the extra factors help. Export to CSV.
+
+Scores:
+- **Match score** = 100 × (1 − Brier / 0.25). 0 = coin flip, 100 = perfect. Brier is the average of (1 − chance given to the real winner)².
+- **Placement score** = 100 × rank correlation between predicted and real final placings.
+- **Quality score** = average of the two.
+- Also shown: % of matches the favorite won, log-loss, champion odds and their rank.
+
+The format of a past event is guessed from how many teams and matches it had (Swiss, GSL, bracket, round robin). If it can't tell, match-level accuracy still works and you can set the format in **Format & teams…**. Recent events overlap the months the weights were fitted on, so they're partly in-sample.
+
+## HLTV and Cloudflare
+
+HLTV blocks normal HTTP clients (that was the 403). The app now loads HLTV pages in a hidden built-in Chromium (Qt WebEngine), like your normal browser. If Cloudflare asks for a click, a small window pops up; do it once and the cookie is kept in `~/.cache/cs2sim/web`. Pages of finished events are cached for 30 days, everything else for 6 hours.
 
 ## Where the parameters come from (no manual input needed)
 

@@ -68,4 +68,12 @@ QLabel#rank {{ color: {MUTED}; font-size: 11px; }}
 QLabel#prob {{ color: {MUTED}; font-size: 12px; }}
 QLabel#bo {{ color: {MUTED}; font-size: 11px; }}
 QFrame#resultBox {{ background: {PANEL}; border: 1px solid {BORDER}; border-radius: 6px; }}
+QFrame#pool {{ background: {PANEL}; border: 1px solid {BORDER}; border-radius: 8px; }}
+QFrame#pool[kind="adv"] {{ background: #213b2c; border: 1px solid #3f8a5c; }}
+QFrame#pool[kind="out"] {{ background: #3a2426; border: 1px solid #8a4a4f; }}
+QLabel#poolHead {{ color: {MUTED}; font-weight: 600; font-size: 12px; letter-spacing: 0.5px; }}
+QLabel#finalTeam {{ padding: 3px 4px; font-weight: 600; }}
+QLabel#finalTbd {{ padding: 3px 4px; color: {MUTED}; font-style: italic; }}
+QFrame#card[tbd="true"] {{ background: transparent; border: 1px dashed {BORDER}; }}
+QFrame#teamRow[state="tbd"] QLabel {{ color: {MUTED}; font-style: italic; }}
 """
