@@ -18,7 +18,7 @@ import numpy as np
 
 from . import hltv
 from .calibrate import auto_weights
-from .data_vrs import VRSData, Match, compute_features, TeamFeatures
+from .data_vrs import VRSData, Match, compute_features, TeamFeatures, load_invitation, seeding_snapshot_for
 from .formats import Ctx, snake_groups
 from .model import Weights, rating_breakdown
 from .presets import PRESETS
@@ -63,6 +63,9 @@ class TournamentConfig:
     final_bo: int = 3
     advance: int = 2
     hltv_ids: dict = field(default_factory=dict)       # VRS name -> HLTV team id
+    major_bo: tuple = ("valve", "valve", "valve")     # Bo rule for Major stages 1-3
+    start: str = ""                                    # event start (YYYY-MM-DD), for seeding
+    seed_snapshot: str = ""                            # VRS snapshot used for seeding
 
     def all_teams(self) -> list[str]:
         if self.fmt.startswith("Valve Major"):
@@ -93,6 +96,7 @@ class Session:
         self.manual: dict[str, float] = {}
         self.breakdown: dict[str, dict] = {}
         self.pair_rules_named: list[dict] = []       # [{a, b, temp, winner}]
+        self.team_temp: dict[str, float] = {}         # team -> chaos multiplier for its matches
         self.picks: dict = {}                         # (stage, rnd, frozenset(names)) -> winner name
         self.ref_date: dt.date | None = None
         self.hltv_status = "not used"
@@ -100,6 +104,7 @@ class Session:
         self.live_data: VRSData | None = None
         self.actual = None            # evaluate.Actual for past events
         self.format_known = True
+        self.seed_data: VRSData | None = None   # Valve invitation standings used for seeding
 
     # ------------------------------------------------------------------ load
     def load(self, progress=None):
@@ -109,8 +114,9 @@ class Session:
         except Exception as e:  # noqa: BLE001
             w = Weights()
             w.calib_note = f"Auto-calibration failed ({e}); using defaults."
-        self.auto_weights = w
-        self.weights = Weights.from_dict(w.as_dict())
+        from . import store
+        self.auto_weights = store.with_defaults(w)
+        self.weights = Weights.from_dict(self.auto_weights.as_dict())
 
     def team_names(self) -> list[str]:
         return [t.name for t in self.data.ranked_teams()] if self.data else []
@@ -119,18 +125,39 @@ class Session:
     def set_preset(self, name: str):
         p = PRESETS[name]
         known = set(self.team_names())
-        cfg = TournamentConfig(name=name, fmt=p["format"])
+        cfg = TournamentConfig(name=name, fmt=p["format"], start=p.get("start", ""),
+                               major_bo=tuple(p.get("major_bo", ("valve",) * 3)),
+                               final_bo=p.get("final_bo", 3))
+        self.use_seeding_for(cfg.start)
+        cfg.seed_snapshot = self.seed_data.date_key if self.seed_data else ""
         for k in ("stage1", "stage2", "stage3", "teams"):
             setattr(cfg, k, self._seed_sort([n for n in p.get(k, []) if n in known]))
         self.set_config(cfg)
+
+    def use_seeding_for(self, start: str | None):
+        """Seed with Valve's invitation standings from ~2 weeks before the event (Valve's pre-event seeding)."""
+        self.seed_data = None
+        if not start:
+            return
+        try:
+            self.seed_data = load_invitation(seeding_snapshot_for(dt.date.fromisoformat(start)))
+        except Exception:  # noqa: BLE001  (offline etc. -> live ranks)
+            self.seed_data = None
 
     def set_config(self, cfg: TournamentConfig):
         self.cfg = cfg
         self.picks = {}
         self.last_result = None
 
+    def seed_rank_of(self, name: str) -> int:
+        for src in (self.seed_data, self.data):
+            t = src.get(name) if src else None
+            if t:
+                return t.rank
+        return 10**6
+
     def _seed_sort(self, names: list[str]) -> list[str]:
-        return sorted(names, key=lambda n: self.data.get(n).rank if self.data.get(n) else 10**6)
+        return sorted(names, key=self.seed_rank_of)
 
     # -------------------------------------------------------- team data
     def load_team_histories(self, progress=None):
@@ -206,6 +233,11 @@ class Session:
         bonus = [self.breakdown[n]["Playoff dropoff"] for n in names]
         return names, idx, R, {s: bonus for s in PLAYOFF_STAGES}
 
+    def team_temps(self, names) -> list | None:
+        if not any(abs(v - 1.0) > 1e-9 for v in self.team_temp.values()):
+            return None
+        return [float(self.team_temp.get(n, 1.0)) for n in names]
+
     def stage_temp(self) -> dict:
         return {s: self.weights.temp_playoffs for s in PLAYOFF_STAGES}
 
@@ -221,7 +253,8 @@ class Session:
         c = self.cfg
         ids = lambda lst: [idx[n] for n in lst if n in idx]  # noqa: E731  (lists are already in seed order)
         if c.fmt.startswith("Valve Major"):
-            return ValveMajor(ids(c.stage1), ids(c.stage2), ids(c.stage3), final_bo=c.final_bo)
+            return ValveMajor(ids(c.stage1), ids(c.stage2), ids(c.stage3), final_bo=c.final_bo,
+                              stage_bo=tuple(c.major_bo))
         if c.fmt == "Swiss + playoffs":
             return SwissEvent(ids(c.teams), wins=c.wins, bo_mode=c.bo_mode, pairing=c.pairing,
                               playoffs=c.playoffs, final_bo=c.final_bo)
@@ -262,7 +295,7 @@ class Session:
         ev = self.build_event(idx)
         matches, done, place = manual_walk(ev, R, self.weights.scale, self.weights.bo_temp(),
                                            self.pair_rules(idx), self.forced_ids(idx),
-                                           self.stage_temp(), bonus)
+                                           self.stage_temp(), bonus, self.team_temps(names))
         out, wl = [], {}
         for m in matches:
             a, b = names[m["a"]], names[m["b"]]
@@ -309,6 +342,67 @@ class Session:
                 break
         self.walk()
 
+    def expected_scores(self, stage: str) -> dict[str, float] | None:
+        """
+        How strong each team is expected to be in a stage, from the last Monte Carlo run
+        (higher = better). Swiss/groups/round robin: expected wins in that stage (given the
+        team plays it). Playoffs/bracket: minus the expected final placement.
+        """
+        res = self.last_result
+        if res is None:
+            return None
+        if stage in ("Playoffs", "Bracket"):
+            pl = res.placement
+            return {r["Team"]: -float(r["Expected place"]) for _, r in pl.iterrows()}
+        df = res.tables.get(stage)
+        if df is None or df.empty:
+            return None
+        recs = [c for c in df.columns if "-" in c and c.replace("-", "").isdigit()]
+        if not recs:
+            return None
+        out = {}
+        for _, r in df.iterrows():
+            tot = sum(float(r[c]) for c in recs)
+            if tot > 0:
+                out[r["Team"]] = sum(float(r[c]) * int(c.split("-")[0]) for c in recs) / tot
+        return out
+
+    def fill_stage_expected(self) -> tuple[int, str | None, bool]:
+        """
+        Pick every remaining match of the current stage so results follow the Monte Carlo's
+        expectations. Returns (matches picked, stage, used_expectations).
+        """
+        stage, n, used = None, 0, True
+        for _ in range(100):
+            matches, done, _, _ = self.walk()
+            pending = [m for m in matches if m["winner"] is None]
+            if done or not pending:
+                break
+            if stage is None:
+                stage = pending[0]["stage"]
+                score = self.expected_scores(stage)
+                used = bool(score)
+                score = score or {}
+                place = self.expected_scores("Playoffs") or {}      # tiebreak: overall expected placing
+            if pending[0]["stage"] != stage:
+                break                                          # this stage is finished
+            for m in pending:
+                if m["stage"] != stage:
+                    continue
+                a, b = m["a"], m["b"]
+                ka = (score.get(a), place.get(a))
+                kb = (score.get(b), place.get(b))
+                if ka[0] is not None and kb[0] is not None and abs(ka[0] - kb[0]) > 1e-9:
+                    w = a if ka[0] > kb[0] else b
+                elif ka[1] is not None and kb[1] is not None and ka[1] != kb[1]:
+                    w = a if ka[1] > kb[1] else b
+                else:
+                    w = a if m["p"] >= 0.5 else b                 # no Monte Carlo data: favorite
+                self.picks[m["key"]] = w
+                n += 1
+        self.walk()
+        return n, stage, used
+
     def fill_actual(self) -> int:
         """Pick the real winners (past events) as long as our pairings match reality."""
         if not self.actual:
@@ -351,7 +445,8 @@ class Session:
                     scale=self.weights.scale, noise_sd=self.weights.noise_sd,
                     bo_temp=self.weights.bo_temp(), pair_rules=self.pair_rules(idx),
                     forced=self.forced_ids(idx) if lock_picks else None,
-                    stage_temp=self.stage_temp(), stage_bonus=bonus, n_sims=n_sims)
+                    stage_temp=self.stage_temp(), stage_bonus=bonus, team_temp=self.team_temps(names),
+                    n_sims=n_sims)
 
     def run_mc(self, n_sims: int, lock_picks: bool = True, progress=None) -> MCResult:
         res = run_monte_carlo(**self.mc_args(n_sims, lock_picks), progress=progress)
@@ -361,5 +456,5 @@ class Session:
     def win_prob(self, a: str, b: str, bo: int, stage: str | None = None) -> float:
         names, idx, R, bonus = self._arrays()
         ctx = Ctx(R.tolist(), random.Random(0), self.weights.scale, self.weights.bo_temp(),
-                  self.pair_rules(idx), {}, self.stage_temp(), bonus)
+                  self.pair_rules(idx), {}, self.stage_temp(), bonus, self.team_temps(names))
         return ctx.prob(idx[a], idx[b], bo, stage)

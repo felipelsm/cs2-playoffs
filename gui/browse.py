@@ -5,13 +5,18 @@ import datetime as dt
 
 import pandas as pd
 from PySide6.QtCore import Qt, QDate, Signal
+import re
+
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QDateEdit, QDialog, QFileDialog, QGridLayout, QHBoxLayout, QHeaderView,
-    QLabel, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
+    QLabel, QLineEdit, QProgressBar, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget,
+    QVBoxLayout, QWidget,
 )
+from .style import style_date_edit
 
 from core import hltv
 from .results import fill_table, make_table
+from .busy import BusyOverlay
 
 PRIZES = [("Any prize", 0), ("$100k+", 100000), ("$250k+", 250000), ("$500k+", 500000), ("$1M+", 1000000)]
 
@@ -51,6 +56,13 @@ class BrowseDialog(QDialog):
         self.run_job = run_job
         self.up_events, self.past_events = [], []
         v = QVBoxLayout(self)
+        self.search = QLineEdit()
+        self.search.setObjectName("search")
+        self.search.setPlaceholderText("Search event names (e.g. Major, IEM, BLAST, Cologne)…")
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self._filter)
+        self.search.returnPressed.connect(self._search_enter)
+        v.addWidget(self.search)
         self.tabs = QTabWidget()
         v.addWidget(self.tabs, 1)
 
@@ -70,6 +82,7 @@ class BrowseDialog(QDialog):
         h = QHBoxLayout()
         self.d_from = QDateEdit(QDate.currentDate().addMonths(-12)); self.d_from.setCalendarPopup(True)
         self.d_to = QDateEdit(QDate.currentDate()); self.d_to.setCalendarPopup(True)
+        style_date_edit(self.d_from); style_date_edit(self.d_to)
         self.kind = QComboBox(); self.kind.addItems(list(hltv.ARCHIVE_TYPES)); self.kind.setCurrentText("International LANs")
         self.prize = QComboBox(); self.prize.addItems([p for p, _ in PRIZES]); self.prize.setCurrentIndex(3)
         for lab, wd in (("From", self.d_from), ("To", self.d_to), ("Type", self.kind), ("Prize", self.prize)):
@@ -77,7 +90,8 @@ class BrowseDialog(QDialog):
         b = QPushButton("Search"); b.setObjectName("primary"); b.clicked.connect(self._load_past); h.addWidget(b)
         h.addStretch(1)
         pv.addLayout(h)
-        note = QLabel("Valve's VRS data starts in 2024, so earlier events can't be rated.")
+        note = QLabel("Valve's VRS data starts in 2024, so earlier events can't be rated. "
+                      "The search box filters what's loaded; widen the dates or prize filter to find more.")
         note.setObjectName("muted")
         pv.addWidget(note)
         self.past_tbl = _events_table()
@@ -94,29 +108,71 @@ class BrowseDialog(QDialog):
         h.addWidget(ob)
         cb = QPushButton("Close"); cb.clicked.connect(self.reject); h.addWidget(cb)
         v.addLayout(h)
-        self.tabs.currentChanged.connect(lambda i: self.bt_btn.setVisible(i == 1))
+        self.tabs.currentChanged.connect(lambda i: (self.bt_btn.setVisible(i == 1), self._filter(self.search.text())))
         self.bt_btn.setVisible(False)
+        self.busy = BusyOverlay(self.tabs)
+
+    def _err(self, msg):
+        self.busy.stop()
+        self.status.setText(f"Couldn't load: {msg}")
 
     def _load_up(self):
         self.status.setText("Loading upcoming events from HLTV…")
-        self.run_job(lambda progress=None: hltv.upcoming_events(), on_done=self._up_done)
+        self.busy.start("Loading upcoming events from HLTV…")
+        self.run_job(lambda progress=None: hltv.upcoming_events(), on_done=self._up_done, on_error=self._err)
 
     def _up_done(self, evs):
+        self.busy.stop()
         self.up_events = evs
         _fill_events(self.up_tbl, evs)
-        self.status.setText(f"{len(evs)} events")
+        self._filter(self.search.text())
 
     def _load_past(self):
         a = self.d_from.date().toString("yyyy-MM-dd")
         b = self.d_to.date().toString("yyyy-MM-dd")
         kind, prize = self.kind.currentText(), PRIZES[self.prize.currentIndex()][1]
         self.status.setText("Searching HLTV's event archive…")
-        self.run_job(lambda progress=None: hltv.archive_events(a, b, kind, prize, pages=3), on_done=self._past_done)
+        self.busy.start("Searching HLTV's event archive…")
+        self.run_job(lambda progress=None: hltv.archive_events(a, b, kind, prize, progress=progress),
+                     on_done=self._past_done, on_progress=self._loading_msg,
+                     on_error=self._err)
+
+    def _loading_msg(self, msg):
+        self.status.setText(str(msg))
+        self.busy.set_message(str(msg))
 
     def _past_done(self, evs):
+        self.busy.stop()
         self.past_events = evs
         _fill_events(self.past_tbl, evs)
-        self.status.setText(f"{len(evs)} past events")
+        self._filter(self.search.text())
+
+    def _filter(self, text):
+        words = [w for w in re.split(r"\s+", text.lower()) if w]
+        shown = {}
+        for name, tbl in (("up", self.up_tbl), ("past", self.past_tbl)):
+            n = 0
+            for r in range(tbl.rowCount()):
+                it = tbl.item(r, 0)
+                ok = all(w in it.text().lower() for w in words) if it else True
+                tbl.setRowHidden(r, not ok)
+                n += ok
+            shown[name] = n
+        tot_up, tot_past = self.up_tbl.rowCount(), self.past_tbl.rowCount()
+        if self.tabs.currentIndex() == 0:
+            self.status.setText(f"{shown['up']} of {tot_up} upcoming events" if tot_up else "")
+        else:
+            self.status.setText(f"{shown['past']} of {tot_past} past events" if tot_past else "")
+
+    def _search_enter(self):
+        # Enter on the Past tab with nothing loaded yet runs the archive search
+        if self.tabs.currentIndex() == 1 and not self.past_events:
+            self._load_past()
+        elif self.tabs.currentIndex() == 0 and not self.up_events:
+            self._load_up()
+
+    def _visible(self, events, tbl):
+        return [events[r] for r in range(tbl.rowCount()) if not tbl.isRowHidden(r) and r < len(events)]
 
     def _open(self, events, row):
         if 0 <= row < len(events):
@@ -124,14 +180,21 @@ class BrowseDialog(QDialog):
             self.accept()
 
     def _open_selected(self):
+        tbl = self.up_tbl if self.tabs.currentIndex() == 0 else self.past_tbl
+        if tbl.currentRow() < 0 or tbl.isRowHidden(tbl.currentRow()):
+            evs = self._visible(self.up_events if tbl is self.up_tbl else self.past_events, tbl)
+            if len(evs) == 1:
+                self.chosen.emit(evs[0]); self.accept()
+            return
         if self.tabs.currentIndex() == 0:
             self._open(self.up_events, self.up_tbl.currentRow())
         else:
             self._open(self.past_events, self.past_tbl.currentRow())
 
     def _backtest(self):
-        if self.past_events:
-            self.backtest_requested.emit(list(self.past_events))
+        evs = self._visible(self.past_events, self.past_tbl)
+        if evs:
+            self.backtest_requested.emit(evs)
             self.accept()
 
 
@@ -152,6 +215,7 @@ class BacktestDialog(QDialog):
         self.kind = QComboBox(); self.kind.addItems(list(hltv.ARCHIVE_TYPES)); self.kind.setCurrentText("International LANs")
         self.prize = QComboBox(); self.prize.addItems([p for p, _ in PRIZES]); self.prize.setCurrentIndex(3)
         self.end = QDateEdit(QDate.currentDate()); self.end.setCalendarPopup(True)
+        style_date_edit(self.end)
         self.sims = QComboBox(); self.sims.addItems(["1,000", "2,000", "5,000"]); self.sims.setCurrentIndex(1)
         for lab, wd in (("Last", self.n), ("events of type", self.kind), ("prize", self.prize),
                         ("ending before", self.end), ("sims/event", self.sims)):
@@ -166,6 +230,11 @@ class BacktestDialog(QDialog):
             info.setObjectName("muted")
             v.addWidget(info)
 
+        ph = QHBoxLayout()
+        self.bar = QProgressBar(); self.bar.setRange(0, 1000); self.bar.setValue(0); self.bar.setTextVisible(True)
+        self.bar.setFormat("%p%")
+        ph.addWidget(self.bar, 1)
+        v.addLayout(ph)
         self.prog = QLabel("")
         self.prog.setObjectName("muted")
         v.addWidget(self.prog)
@@ -207,15 +276,34 @@ class BacktestDialog(QDialog):
             end = self.end.date().toPython()
             start = (end - dt.timedelta(days=730)).isoformat()
             kind, prize = self.kind.currentText(), PRIZES[self.prize.currentIndex()][1]
-            events_fn = lambda: hltv.archive_events(start, end.isoformat(), kind, prize, pages=4)[:n]  # noqa: E731
+            events_fn = lambda: hltv.archive_events(start, end.isoformat(), kind, prize, want=n + 5)[:n]  # noqa: E731
         self.prog.setText("Starting…")
+        self.bar.setValue(0)
         self.start_backtest(events_fn, sims, self._progress, self._done)
 
+    STEPS = (("reading HLTV event page", 0.10), ("reading results", 0.30), ("match histories", 0.50),
+             ("simulating", 0.80), ("done", 1.0))
+
     def _progress(self, msg):
-        self.prog.setText(str(msg))
+        msg = str(msg)
+        self.prog.setText(msg)
+        m = re.match(r"\[(\d+)/(\d+)\]", msg)
+        if m:
+            i, n = int(m.group(1)), int(m.group(2))
+            if msg.endswith("done"):
+                val = 1000
+            else:
+                frac = next((f for key, f in self.STEPS if key in msg), 0.02)
+                val = int(1000 * ((i - 1) + frac) / max(1, n))
+            self.bar.setValue(max(self.bar.value(), min(1000, val)))
+            self.bar.setFormat(f"%p%   ·   event {min(i, n)} of {n}")
+        elif msg.startswith("Stopped"):
+            self.bar.setFormat("stopped")
 
     def _done(self, res):
         self.go.setEnabled(True)
+        self.bar.setValue(1000)
+        self.bar.setFormat("done")
         per_event, pooled, s = res
         self.per_event = per_event
         fmt = lambda x, f="{:.1f}": "-" if x is None else f.format(x)  # noqa: E731

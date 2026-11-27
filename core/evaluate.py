@@ -32,7 +32,7 @@ import numpy as np
 import pandas as pd
 
 from . import hltv
-from .data_vrs import VRSData, Team, snapshot_for
+from .data_vrs import VRSData, Team, snapshot_for, list_snapshot_dates, load_invitation, seeding_snapshot_for
 from .model import Weights, series_prob
 from .tournaments import place_bounds, place_mid
 
@@ -242,8 +242,111 @@ def evaluate(session, mc_result, actual: Actual) -> EventEval:
 # =============================================================================
 # Backtest over many past events
 # =============================================================================
-def prepare_past_session(session_cls, weights: Weights, event: hltv.Event, progress=None):
-    """Fetch an event's teams/results, load the VRS snapshot from before it, build a Session."""
+# =============================================================================
+# Reconstructing how a past event was actually structured and seeded
+# =============================================================================
+def _when(m) -> tuple:
+    return (m.unix or 0, m.date)
+
+
+def split_major(actual: Actual, field_names: list[str]):
+    """
+    Split a 32-team Valve Major into its stages using the real schedule:
+    teams are ordered by their first match (Stage 1 teams play first, then the
+    Stage 2 invites join, then the Stage 3 invites). Returns None if it doesn't fit.
+    """
+    ms = sorted(actual.matches, key=_when)
+    first: dict[str, tuple] = {}
+    for m in ms:
+        for t in (m.team1, m.team2):
+            first.setdefault(t, _when(m))
+    teams = [t for t in field_names if t in first]
+    if len(teams) != 32 or len(ms) < 90:
+        return None
+    order = sorted(teams, key=lambda t: first[t])
+    s1, s2, s3 = order[:16], order[16:24], order[24:32]
+    t2, t3 = min(first[t] for t in s2), min(first[t] for t in s3)
+    st1 = [m for m in ms if _when(m) < t2]
+    st2 = [m for m in ms if t2 <= _when(m) < t3]
+    rest = [m for m in ms if _when(m) >= t3]
+    st3, po = rest[:-7], rest[-7:]
+    return {"s1": s1, "s2": s2, "s3": s3, "matches": (st1, st2, st3, po)}
+
+
+def round1_pairs(stage_matches, n: int) -> list[tuple[str, str]]:
+    seen, pairs = set(), []
+    for m in stage_matches:
+        if m.team1 in seen or m.team2 in seen:
+            continue
+        pairs.append((m.team1, m.team2))
+        seen.update((m.team1, m.team2))
+        if len(pairs) == n // 2:
+            break
+    return pairs
+
+
+def align_to_round1(seeded: list[str], pairs: list[tuple[str, str]]) -> list[str]:
+    """
+    Reorder seeds so round 1 (seed i vs seed i + n/2) reproduces the real pairings,
+    keeping the ranking order as close as possible.
+    """
+    n = len(seeded)
+    pos = {t: i for i, t in enumerate(seeded)}
+    pairs = [p for p in pairs if p[0] in pos and p[1] in pos]
+    if len(pairs) != n // 2 or len({t for p in pairs for t in p}) != n:
+        return seeded
+    ordered = sorted(pairs, key=lambda p: min(pos[p[0]], pos[p[1]]))
+    tops = [min(p, key=lambda t: pos[t]) for p in ordered]
+    bottoms = [max(p, key=lambda t: pos[t]) for p in ordered]
+    return tops + bottoms
+
+
+def detect_bo_rule(stage_matches, n: int = 16) -> str:
+    """Valve (Bo3 only for advance/elim), Cologne-style (rounds 1-2 Bo1, rest Bo3), all Bo1 or all Bo3."""
+    if not stage_matches:
+        return "valve"
+    half = n // 2
+    r1 = stage_matches[:half]
+    r3 = stage_matches[2 * half:3 * half]
+    if r1 and all(m.bo == 3 for m in r1):
+        return "bo3"
+    if all(m.bo == 1 for m in stage_matches):
+        return "bo1"
+    if len(r3) == half and all(m.bo == 3 for m in r3):
+        return "r12bo1"
+    return "valve"
+
+
+def choose_seeding(start: dt.date, teams: list[str], pairs: list[tuple[str, str]]) -> VRSData | None:
+    """
+    Valve seeds with the invitation standings from ~2 weeks before the event.
+    When the real round-1 pairings are known, pick the snapshot that reproduces them.
+    """
+    try:
+        default_key = seeding_snapshot_for(start)
+    except Exception:  # noqa: BLE001
+        return None
+    cands = [d for d in list_snapshot_dates(30)
+             if dt.date.fromisoformat(d.replace("_", "-")) <= start
+             and (start - dt.date.fromisoformat(d.replace("_", "-"))).days <= 120]
+    actual = {frozenset(p) for p in pairs}
+    best, best_score = None, -1
+    for key in sorted(cands, key=lambda k: (k != default_key, k), reverse=False):
+        inv = load_invitation(key)
+        rk = lambda t, inv=inv: inv.get(t).rank if inv.get(t) else 10**6  # noqa: E731
+        order = sorted(teams, key=rk)
+        h = len(order) // 2
+        score = len({frozenset((order[i], order[i + h])) for i in range(h)} & actual) if actual else 0
+        if score > best_score:
+            best, best_score = inv, score
+        if actual and score == len(actual):
+            break
+    return best
+
+
+def prepare_past_session(session_cls, weights: Weights, event: hltv.Event, progress=None,
+                         fit_seeds: bool = True):
+    """Fetch an event's teams/results, load the VRS snapshot from before it, rebuild its real structure."""
     from .session import TournamentConfig   # avoid import cycle
 
     say = progress or (lambda *_: None)
@@ -254,29 +357,70 @@ def prepare_past_session(session_cls, weights: Weights, event: hltv.Event, progr
     start = det.start or event.start or (res[0].date if res else "")
     if not start:
         raise RuntimeError("Couldn't tell when this event started.")
-    snap = snapshot_for(dt.date.fromisoformat(start) - dt.timedelta(days=1))
-    data = VRSData.load(snap)
+    start_d = dt.date.fromisoformat(start)
+    # ratings: latest snapshot before the event (no peeking)
+    data = VRSData.load(snapshot_for(start_d - dt.timedelta(days=1)))
     actual, field_names = map_actual(det, res, data)
     s = session_cls()
     s.live_data = s.data = data
     s.weights = Weights.from_dict(weights.as_dict())
     s.auto_weights = weights
-    fmt = guess_format(len(field_names), actual)
-    cfg = TournamentConfig(name=actual.name, fmt=(fmt or {}).get("fmt", "Round robin"), teams=field_names)
-    for k, v in (fmt or {}).items():
-        if k != "fmt":
-            setattr(cfg, k, v)
+    ms = sorted(actual.matches, key=_when)
+
+    major = split_major(actual, field_names) if (len(field_names) >= 32 or "major" in actual.name.lower()) else None
+    if major:
+        st1, st2, st3, po = major["matches"]
+        pairs = round1_pairs(st1, 16)
+        say(f"{event.name}: finding Valve's seeding")
+        s.seed_data = choose_seeding(start_d, major["s1"], pairs)
+        s1 = align_to_round1(s._seed_sort(major["s1"]), pairs)
+        cfg = TournamentConfig(
+            name=actual.name, fmt="Valve Major (32 teams)", start=start,
+            stage1=s1, stage2=s._seed_sort(major["s2"]), stage3=s._seed_sort(major["s3"]),
+            major_bo=(detect_bo_rule(st1), detect_bo_rule(st2), detect_bo_rule(st3)),
+            final_bo=po[-1].bo if po and po[-1].bo in (3, 5) else 3,
+            seed_snapshot=s.seed_data.date_key if s.seed_data else "")
+        fmt_ok = True
+    else:
+        fmt = guess_format(len(field_names), actual)
+        pairs = round1_pairs(ms, len(field_names))
+        s.seed_data = choose_seeding(start_d, field_names, pairs)
+        teams = s._seed_sort(field_names)
+        if fmt and fmt.get("fmt") == "Swiss + playoffs":
+            teams = align_to_round1(teams, pairs)
+            fmt["bo_mode"] = detect_bo_rule(ms[: 2 * len(teams) + 1], len(teams))
+        cfg = TournamentConfig(name=actual.name, fmt=(fmt or {}).get("fmt", "Round robin"), teams=teams,
+                               start=start, seed_snapshot=s.seed_data.date_key if s.seed_data else "")
+        for k, v in (fmt or {}).items():
+            if k != "fmt":
+                setattr(cfg, k, v)
+        if fmt and fmt.get("fmt") == "Single elimination" and ms:
+            cfg.bo = ms[0].bo if ms[0].bo in (1, 3) else 3
+            cfg.final_bo = ms[-1].bo if ms[-1].bo in (3, 5) else 3
+        fmt_ok = fmt is not None
     s.set_config(cfg)
     s.actual = actual
-    s.format_known = fmt is not None
+    s.format_known = fmt_ok
     say(f"{event.name}: match histories (VRS {data.date})")
     s.load_team_histories()
     s.ref_date = data.date
     s.recompute()
+    if fmt_ok and fit_seeds:
+        say(f"{event.name}: matching seeds to the real pairings")
+        s.seed_fit = fit_seeding(s, progress=say)
     return s
 
 
-def backtest(session_cls, weights: Weights, events: list, n_sims: int = 2000, progress=None):
+def field_strength(s, top: int = 50) -> float:
+    """Share of the event's teams ranked inside the VRS top `top` at the event's snapshot."""
+    names = s.names
+    if not names:
+        return 0.0
+    good = sum(1 for n in names if s.data.get(n) and s.data.get(n).rank <= top)
+    return good / len(names)
+
+
+def backtest(session_cls, weights: Weights, events: list, n_sims: int = 2000, progress=None, runner=None):
     from .tournaments import run_monte_carlo
 
     say = progress or (lambda *_: None)
@@ -289,10 +433,15 @@ def backtest(session_cls, weights: Weights, events: list, n_sims: int = 2000, pr
         except Exception as e:  # noqa: BLE001
             rows.append({"Event": ev.name, "End": ev.end, "Status": f"skipped: {e}"})
             continue
+        if field_strength(s) < 0.5:
+            rows.append({"Event": ev.name, "End": ev.end, "Status": "skipped: most teams are outside the VRS top 50"})
+            continue
         mc = None
         if s.format_known and s.cfg.valid()[0]:
+            say(f"[{i + 1}/{len(events)}] {ev.name}: simulating {n_sims:,} times")
             s.picks = {}
-            mc = run_monte_carlo(**s.mc_args(n_sims, lock_picks=False))
+            a = s.mc_args(n_sims, lock_picks=False)
+            mc = runner(a) if runner else run_monte_carlo(**a)
         e = evaluate(s, mc, s.actual)
         evals.append(e)
         if not e.matches.empty:
@@ -309,6 +458,7 @@ def backtest(session_cls, weights: Weights, events: list, n_sims: int = 2000, pr
             "Champion odds": e.place.get("champion_prob"),
             "Quality": e.quality, "Status": "ok",
         })
+    say(f"[{len(events)}/{len(events)}] done")
     per_event = pd.DataFrame(rows)
     pooled = pd.concat(all_matches) if all_matches else pd.DataFrame()
     mm = match_metrics(pooled, "Model p(winner)") if not pooled.empty else {}
@@ -327,3 +477,125 @@ def backtest(session_cls, weights: Weights, events: list, n_sims: int = 2000, pr
     parts = [x for x in (summary["match_score"], summary["placement_score"]) if x is not None]
     summary["quality"] = float(np.mean(parts)) if parts else None
     return per_event, pooled, summary
+
+
+# =============================================================================
+# Seed fitting: find the seed order that reproduces the real pairings
+# =============================================================================
+def _seed_lists(cfg) -> list[str]:
+    return ["stage1", "stage2", "stage3"] if cfg.fmt.startswith("Valve Major") else ["teams"]
+
+
+def _replay_score(s) -> int:
+    """How many real matches the app's own pairings reproduce, round by round."""
+    s.picks = {}
+    return s.fill_actual()
+
+
+def _fit_swiss_stages(s, progress=None) -> bool:
+    """Fit Swiss seed orders stage by stage. Returns True if this format was handled."""
+    from . import seedfit
+
+    say = progress or (lambda *_: None)
+    cfg = s.cfg
+    ms = sorted(s.actual.matches, key=_when)
+    if cfg.fmt == "Swiss + playoffs":
+        n_sw = len(ms) - n_playoff_matches(cfg)
+        hist = seedfit.SwissHistory(ms[:n_sw], cfg.teams)
+        say("Matching seeds to the real Swiss pairings…")
+        cfg.teams, got, tot = seedfit.fit_swiss_order(cfg.teams, hist, cfg.pairing)
+        say(f"Seeds fitted: {got}/{tot} Swiss matches explained")
+        return True
+    if cfg.fmt.startswith("Valve Major"):
+        major = split_major(s.actual, s.names)
+        if not major:
+            return False
+        st1, st2, st3, _ = major["matches"]
+        say("Matching Stage 1 seeds to the real pairings…")
+        h1 = seedfit.SwissHistory(st1, cfg.stage1)
+        cfg.stage1, g1, t1 = seedfit.fit_swiss_order(cfg.stage1, h1)
+        a1 = h1.advancers(cfg.stage1)
+        say("Matching Stage 2 seeds…")
+        h2 = seedfit.SwissHistory(st2, cfg.stage2 + a1)
+        o2, g2, t2 = seedfit.fit_swiss_order(cfg.stage2 + a1, h2, top_only=True)
+        cfg.stage2 = o2[:8]
+        a2 = h2.advancers(o2)
+        say("Matching Stage 3 seeds…")
+        h3 = seedfit.SwissHistory(st3, cfg.stage3 + a2)
+        o3, g3, t3 = seedfit.fit_swiss_order(cfg.stage3 + a2, h3, top_only=True)
+        cfg.stage3 = o3[:8]
+        say(f"Seeds fitted: Stage 1 {g1}/{t1}, Stage 2 {g2}/{t2}, Stage 3 {g3}/{t3}")
+        return True
+    return False
+
+
+def fit_seeding(s, progress=None, max_passes: int = 8) -> tuple[int, int]:
+    """
+    Hill-climb over seed orders (starting from the VRS order) until the bracket
+    reproduces as many real matches as possible. Organizers often seed from
+    things the VRS doesn't show (e.g. Stage 3 advancers are seeded by their
+    Stage 2 results), so the real later-round pairings are the ground truth.
+    Moves: swap two seeds, or swap two seeds together with their round-1 opponents
+    (keeps round 1 intact while reordering pairs). Returns (reproduced, total).
+    """
+    if not s.actual or not s.actual.matches:
+        return 0, 0
+    total = len(s.actual.matches)
+    # Swiss stages: annealing search that keeps the real round 1 intact (see seedfit.py)
+    try:
+        if _fit_swiss_stages(s, progress):
+            got = _replay_score(s)
+            s.picks = {}          # leave the bracket empty; "Actual results" fills it on request
+            return got, total
+    except Exception:  # noqa: BLE001  fall back to the simple hill climb below
+        pass
+    keys = _seed_lists(s.cfg)
+    best = _replay_score(s)
+    if best >= total:
+        return best, total
+
+    def opponents():
+        s.picks = {}
+        matches, *_ = s.walk()
+        first = matches[0]["stage"] if matches else None
+        opp = {}
+        for m in matches:
+            if m["stage"] == first and m["round"] == 1:
+                opp[m["a"]], opp[m["b"]] = m["b"], m["a"]
+        return opp
+
+    for p in range(max_passes):
+        improved = False
+        opp = opponents()
+        for key in keys:
+            lst = getattr(s.cfg, key)
+            n = len(lst)
+            pos = {t: i for i, t in enumerate(lst)}
+            moves = []
+            for i in range(n):
+                for j in range(i + 1, n):
+                    moves.append(((i, j),))
+                    a, b = opp.get(lst[i]), opp.get(lst[j])
+                    if a in pos and b in pos and len({i, j, pos[a], pos[b]}) == 4:
+                        moves.append(((i, j), (pos[a], pos[b])))
+            for mv in moves:
+                trial = list(lst)
+                for x, y in mv:
+                    trial[x], trial[y] = trial[y], trial[x]
+                setattr(s.cfg, key, trial)
+                sc = _replay_score(s)
+                if sc > best:
+                    best, lst, improved = sc, trial, True
+                    pos = {t: i for i, t in enumerate(lst)}
+                    if progress:
+                        progress(f"Fitting seeds to the real pairings: {best}/{total} matches reproduced")
+                    if best >= total:
+                        s.picks = {}
+                        return best, total
+                else:
+                    setattr(s.cfg, key, lst)
+            setattr(s.cfg, key, lst)
+        if not improved:
+            break
+    s.picks = {}
+    return best, total

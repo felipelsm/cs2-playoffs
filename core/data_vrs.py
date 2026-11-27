@@ -161,6 +161,28 @@ def snapshot_for(date: dt.date) -> str:
     return max(ok)
 
 
+def seeding_snapshot_for(start: dt.date, min_days: int = 14) -> str:
+    """
+    Snapshot Valve uses for pre-event seeding: the latest one published at least
+    ~2 weeks before the event (checked: Cologne Major 2026 (Jun 2) -> May 4,
+    Singapore Major 2026 (Nov 25) -> Nov 2).
+    """
+    return snapshot_for(start - dt.timedelta(days=min_days))
+
+
+def load_invitation(date_key: str) -> "VRSData":
+    """Valve's global standings from the invitation folder (used for seeding). Falls back to live."""
+    try:
+        md = _get_text(f"{RAW}/invitation/{date_key[:4]}/standings_global_{date_key}.md",
+                       f"invitation_global_{date_key}.md")
+        teams = parse_standings(md)
+        if teams:
+            return VRSData(date_key, teams)
+    except Exception:  # noqa: BLE001
+        pass
+    return VRSData.load(date_key)
+
+
 def parse_standings(md: str) -> list[Team]:
     teams = []
     for line in md.splitlines():

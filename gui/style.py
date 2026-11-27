@@ -77,3 +77,63 @@ QLabel#finalTbd {{ padding: 3px 4px; color: {MUTED}; font-style: italic; }}
 QFrame#card[tbd="true"] {{ background: transparent; border: 1px dashed {BORDER}; }}
 QFrame#teamRow[state="tbd"] QLabel {{ color: {MUTED}; font-style: italic; }}
 """
+
+
+def apply_palette(app):
+    """Dark palette so built-in Qt widgets (calendars, menus, popups) match the theme."""
+    from PySide6.QtGui import QPalette, QColor
+    p = QPalette()
+    c = QColor
+    for role, col in (
+        (QPalette.Window, BG), (QPalette.WindowText, TEXT), (QPalette.Base, PANEL),
+        (QPalette.AlternateBase, "#2a3242"), (QPalette.Text, TEXT), (QPalette.Button, CARD),
+        (QPalette.ButtonText, TEXT), (QPalette.Highlight, ACCENT), (QPalette.HighlightedText, "#ffffff"),
+        (QPalette.ToolTipBase, PANEL), (QPalette.ToolTipText, TEXT), (QPalette.PlaceholderText, MUTED),
+        (QPalette.Link, ACCENT), (QPalette.BrightText, "#ffffff"),
+    ):
+        p.setColor(role, c(col))
+    for role in (QPalette.WindowText, QPalette.Text, QPalette.ButtonText):
+        p.setColor(QPalette.Disabled, role, c("#5d6678"))
+    app.setPalette(p)
+
+
+def style_date_edit(de):
+    """Readable calendar popup: no red weekends, clear day numbers."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QTextCharFormat, QColor, QBrush
+    cal = de.calendarWidget()
+    fmt = QTextCharFormat()
+    fmt.setForeground(QBrush(QColor(TEXT)))
+    for day in (Qt.Saturday, Qt.Sunday):
+        cal.setWeekdayTextFormat(day, fmt)
+    head = QTextCharFormat()
+    head.setForeground(QBrush(QColor(MUTED)))
+    head.setBackground(QBrush(QColor(CARD)))
+    cal.setHeaderTextFormat(head)
+    cal.setGridVisible(False)
+    cal.setVerticalHeaderFormat(cal.VerticalHeaderFormat.NoVerticalHeader)
+    de.setDisplayFormat("yyyy-MM-dd")
+
+
+QSS += f"""
+QDateEdit, QAbstractSpinBox {{
+  background: {CARD}; color: {TEXT}; border: 1px solid {BORDER}; border-radius: 5px; padding: 4px 6px;
+}}
+QDateEdit::drop-down {{ border: none; width: 18px; }}
+QCalendarWidget QWidget {{ background: {PANEL}; color: {TEXT}; }}
+QCalendarWidget QWidget#qt_calendar_navigationbar {{ background: {CARD}; }}
+QCalendarWidget QToolButton {{
+  background: transparent; color: {TEXT}; font-weight: 600; border: none; padding: 4px 8px; margin: 2px;
+}}
+QCalendarWidget QToolButton:hover {{ background: {CARD_HOVER}; border-radius: 4px; }}
+QCalendarWidget QToolButton::menu-indicator {{ image: none; }}
+QCalendarWidget QMenu {{ background: {PANEL}; color: {TEXT}; }}
+QCalendarWidget QSpinBox {{ background: {CARD}; color: {TEXT}; }}
+QCalendarWidget QAbstractItemView:enabled {{
+  background: {PANEL}; color: {TEXT}; selection-background-color: {ACCENT}; selection-color: white; outline: 0;
+}}
+QCalendarWidget QAbstractItemView:disabled {{ color: #5d6678; }}
+QMenu {{ background: {PANEL}; border: 1px solid {BORDER}; }}
+QMenu::item:selected {{ background: {ACCENT}; }}
+QLineEdit#search {{ padding: 6px 10px; border-radius: 14px; }}
+"""

@@ -36,7 +36,8 @@ class Ctx:
 
     def __init__(self, R, rng: random.Random, scale: float, bo_temp: dict,
                  pair_rules: dict | None = None, forced: dict | None = None,
-                 stage_temp: dict | None = None, stage_bonus: dict | None = None):
+                 stage_temp: dict | None = None, stage_bonus: dict | None = None,
+                 team_temp: list | None = None):
         self.R = R
         self.rng = rng
         self.scale = scale
@@ -44,11 +45,14 @@ class Ctx:
         self.pair_rules = pair_rules or {}
         self.forced = forced or {}
         self.stage_temp = stage_temp or {}
-        self.stage_bonus = stage_bonus or {}   # {stage: [rating delta per team]} e.g. playoff dropoff
+        self.stage_bonus = stage_bonus or {}
+        self.team_temp = team_temp          # [multiplier per team] or None   # {stage: [rating delta per team]} e.g. playoff dropoff
 
     def prob(self, a: int, b: int, bo: int, stage: str | None = None) -> float:
         """Series win probability for a over b (ignores forced results)."""
         t = self.bo_temp.get(bo, 1.0) * self.stage_temp.get(stage, 1.0)
+        if self.team_temp is not None:
+            t *= self.team_temp[a] * self.team_temp[b]
         rule = self.pair_rules.get(frozenset((a, b)))
         if rule and rule[0]:
             t *= rule[0]
@@ -127,6 +131,41 @@ def _fallback(group):
     return [(group[i], group[k - 1 - i]) for i in range(k // 2)]
 
 
+def swiss_pairs(active, W, L, played, opps, init, rnd, pairing="valve"):
+    """
+    Pairings for one Swiss round (round 2+), given the current records.
+    Valve: same-record pools, ordered by Difficulty (Buchholz) then initial seed;
+    rounds 2-3 highest vs lowest without rematches; 6-team pools in rounds 4-5 use
+    the priority table.
+    """
+    def difficulty(t):
+        return sum(W[o] - L[o] for o in opps[t])
+
+    groups = defaultdict(list)
+    for t in active:
+        groups[(W[t], L[t])].append(t)
+    keys = sorted(groups, key=lambda k: (-(k[0] - k[1]), -k[0]))
+    pairs, carry = [], []
+    for k in keys:
+        if pairing == "valve":
+            g = sorted(groups[k], key=lambda t: (-difficulty(t), init[t]))
+        else:
+            g = sorted(groups[k], key=lambda t: init[t])
+        g = carry + g
+        carry = []
+        if len(g) % 2 == 1:
+            carry = [g.pop()]
+        res = None
+        if pairing == "valve" and rnd >= 4 and len(g) == 6:
+            res = _priority(g, played)
+        if res is None:
+            res = _high_low(g, played)
+        if res is None:
+            res = _fallback(g)
+        pairs.extend(res)
+    return pairs
+
+
 def run_swiss(ctx: Ctx, seeds: list[int], wins_needed: int = 3, bo_mode: str = "valve",
               pairing: str = "valve", stage: str = "Swiss"):
     """Returns (final_order, records{team:(w,l)}, difficulty{team:int})."""
@@ -154,35 +193,16 @@ def run_swiss(ctx: Ctx, seeds: list[int], wins_needed: int = 3, bo_mode: str = "
             half = n // 2
             pairs = [(seeds[i], seeds[i + half]) for i in range(half)]
         else:
-            groups = defaultdict(list)
-            for t in act:
-                groups[(W[t], L[t])].append(t)
-            keys = sorted(groups, key=lambda k: (-(k[0] - k[1]), -k[0]))
-            pairs, carry = [], []
-            for k in keys:
-                if pairing == "valve":
-                    g = sorted(groups[k], key=lambda t: (-difficulty(t), init[t]))
-                else:
-                    g = sorted(groups[k], key=lambda t: init[t])
-                g = carry + g
-                carry = []
-                if len(g) % 2 == 1:
-                    carry = [g.pop()]
-                res = None
-                if pairing == "valve" and rnd >= 4 and len(g) == 6:
-                    res = _priority(g, played)
-                if res is None:
-                    res = _high_low(g, played)
-                if res is None:
-                    res = _fallback(g)
-                pairs.extend(res)
+            pairs = swiss_pairs(act, W, L, played, opps, init, rnd, pairing)
 
         for a, b in pairs:
             if bo_mode == "bo3":
                 bo = 3
             elif bo_mode == "bo1":
                 bo = 1
-            else:
+            elif bo_mode == "r12bo1":          # rounds 1-2 Bo1, everything after Bo3
+                bo = 1 if rnd <= 2 else 3
+            else:                              # Valve: Bo3 only for advancement/elimination
                 decisive = (W[a] == wins_needed - 1 or L[a] == losses_needed - 1
                             or W[b] == wins_needed - 1 or L[b] == losses_needed - 1)
                 bo = 3 if decisive else 1

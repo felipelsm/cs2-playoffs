@@ -9,6 +9,7 @@ records a final "Placement" label per team (e.g. "1", "2", "3-4", "9-11").
 from __future__ import annotations
 
 import random
+import threading
 import time
 from collections import defaultdict
 from dataclasses import dataclass
@@ -85,6 +86,7 @@ class ValveMajor:
     stage2_inv: list[int]
     stage3_inv: list[int]
     final_bo: int = 3
+    stage_bo: tuple = ("valve", "valve", "valve")   # Bo rule per Swiss stage
 
     def stages(self):
         lab = swiss_labels(3) + ["Advance"]
@@ -96,7 +98,8 @@ class ValveMajor:
         ]
 
     def _stage(self, ctx, name, seeds, rec, offset):
-        order, records, _ = run_swiss(ctx, seeds, 3, "valve", "valve", name)
+        bo_mode = self.stage_bo[int(name[-1]) - 1] if name[-1].isdigit() else "valve"
+        order, records, _ = run_swiss(ctx, seeds, 3, bo_mode, "valve", name)
         for t, (w, l) in records.items():
             rec(name, t, f"{w}-{l}")
             if name != "Stage 1":
@@ -225,6 +228,41 @@ def place_mid(lab: str) -> float:
 
 
 # =============================================================================
+# Pause / stop control for a running Monte Carlo
+# =============================================================================
+class MCCancelled(Exception):
+    pass
+
+
+class MCControl:
+    """Shared between the UI thread and the simulation thread."""
+
+    def __init__(self):
+        self._go = threading.Event()
+        self._go.set()
+        self.cancelled = False
+
+    @property
+    def paused(self) -> bool:
+        return not self._go.is_set()
+
+    def pause(self):
+        self._go.clear()
+
+    def resume(self):
+        self._go.set()
+
+    def cancel(self):
+        self.cancelled = True
+        self._go.set()
+
+    def checkpoint(self):
+        self._go.wait()
+        if self.cancelled:
+            raise MCCancelled("Simulation stopped")
+
+
+# =============================================================================
 # Monte Carlo runner
 # =============================================================================
 @dataclass
@@ -237,7 +275,7 @@ class MCResult:
     seconds: float
 
 
-def run_monte_carlo(
+def simulate_counts(
     event,
     team_names: list[str],
     ratings: np.ndarray,
@@ -248,11 +286,13 @@ def run_monte_carlo(
     forced: dict | None = None,
     stage_temp: dict | None = None,
     stage_bonus: dict | None = None,
+    team_temp: list | None = None,
     n_sims: int = 10000,
     seed: int | None = None,
     progress=None,
-) -> MCResult:
-    t0 = time.time()
+    control=None,
+) -> dict:
+    """Play n_sims tournaments and count outcomes: {stage: {team_id: {label: count}}}."""
     rng = random.Random(seed)
     nrng = np.random.default_rng(seed)
     counts = defaultdict(lambda: defaultdict(lambda: defaultdict(int)))
@@ -263,20 +303,43 @@ def run_monte_carlo(
     k = len(team_names)
     for i in range(n_sims):
         r = ratings + (nrng.normal(0.0, noise_sd, k) if noise_sd > 0 else 0.0)
-        ctx = Ctx(r.tolist(), rng, scale, bo_temp, pair_rules, forced, stage_temp, stage_bonus)
+        ctx = Ctx(r.tolist(), rng, scale, bo_temp, pair_rules, forced, stage_temp, stage_bonus, team_temp)
         event.simulate(ctx, rec)
-        if progress and i % 500 == 0:
-            progress(i / n_sims)
+        if i % 100 == 0:
+            if control is not None:
+                control.checkpoint()
+            if progress and i % 200 == 0:
+                progress(i / n_sims)
+    if progress:
+        progress(1.0)
+    return {st: {t: dict(labs) for t, labs in teams.items()} for st, teams in counts.items()}
 
+
+def merge_counts(parts: list[dict]) -> dict:
+    out: dict = {}
+    for part in parts:
+        for st, teams in part.items():
+            for t, labs in teams.items():
+                d = out.setdefault(st, {}).setdefault(t, {})
+                for lab, c in labs.items():
+                    d[lab] = d.get(lab, 0) + c
+    return out
+
+
+def finalize_counts(stages: list, team_names: list[str], counts: dict, n_sims: int,
+                    seconds: float = 0.0) -> MCResult:
+    """Turn outcome counts into the probability tables shown in the app."""
+    k = len(team_names)
     tables, stage_labels = {}, {}
-    for stage, labels in event.stages():
+    for stage, labels in stages:
         stage_labels[stage] = labels
         rec_labs = [l for l in labels if "-" in l and l.replace("-", "").isdigit()]
         rows = []
-        for t in sorted(counts[stage].keys()):
+        sc = counts.get(stage, {})
+        for t in sorted(sc.keys()):
             row = {"Team": team_names[t]}
             for lab in labels:
-                row[lab] = counts[stage][t].get(lab, 0) / n_sims
+                row[lab] = sc[t].get(lab, 0) / n_sims
             if rec_labs:
                 tot = sum(row[l] for l in rec_labs)
                 if tot > 0:
@@ -291,11 +354,11 @@ def run_monte_carlo(
             df = df.sort_values(sort_col, ascending=False).reset_index(drop=True)
         tables[stage] = df
 
-    # placement table + expected placement
-    labs = sorted({l for t in counts[PLACEMENT] for l in counts[PLACEMENT][t]}, key=place_bounds)
+    pc = counts.get(PLACEMENT, {})
+    labs = sorted({l for t in pc for l in pc[t]}, key=place_bounds)
     rows = []
     for t in range(k):
-        c = counts[PLACEMENT].get(t, {})
+        c = pc.get(t, {})
         row = {"Team": team_names[t]}
         exp = 0.0
         for lab in labs:
@@ -305,16 +368,20 @@ def run_monte_carlo(
         row["Expected place"] = exp
         rows.append(row)
     placement = pd.DataFrame(rows).sort_values("Expected place").reset_index(drop=True)
-
-    # overview: expected rank, most likely finish, then P(each placement)
     ov = placement.copy()
     ov.insert(1, "Exp. rank", range(1, len(ov) + 1))
     ov["Most likely finish"] = ov[labs].idxmax(axis=1) if labs else ""
-
-    if progress:
-        progress(1.0)
     return MCResult(tables=tables, stage_labels=stage_labels, placement=placement, overview=ov,
-                    n_sims=n_sims, seconds=time.time() - t0)
+                    n_sims=n_sims, seconds=seconds)
+
+
+def run_monte_carlo(event, team_names, *args, n_sims: int = 10000, progress=None, control=None,
+                    **kwargs) -> MCResult:
+    """Single-process version (used by backtests and tests)."""
+    t0 = time.time()
+    counts = simulate_counts(event, team_names, *args, n_sims=n_sims, progress=progress,
+                             control=control, **kwargs)
+    return finalize_counts(event.stages(), team_names, counts, n_sims, time.time() - t0)
 
 
 def expected_outcome(placement: pd.DataFrame) -> pd.DataFrame:
@@ -340,26 +407,44 @@ def expected_outcome(placement: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def expected_swiss_table(df: pd.DataFrame, wins: int = 3) -> pd.DataFrame:
-    """Fill Swiss record slots (3-0 x2, 3-1 x3, ...) by expected wins."""
+def _swiss_slot_sizes(n: int, wins: int) -> list[int] | None:
+    """Expected number of teams per final record (3-0, 3-1, 3-2, 2-3, 1-3, 0-3)."""
+    from math import comb
+    adv = [n * comb(wins - 1 + l, l) / 2 ** (wins + l) for l in range(wins)]
+    sizes = [round(x) for x in adv] + [round(x) for x in reversed(adv)]
+    return sizes if sum(sizes) == n else None
+
+
+def expected_swiss_table(df: pd.DataFrame, wins: int = 3, n_teams: int | None = None) -> pd.DataFrame:
+    """
+    Most likely final Swiss table: record slots (3-0 x2, 3-1 x3, ...) filled by
+    expected wins. Works for later Major stages too: there the field isn't known
+    yet, so it takes the teams most likely to play the stage and uses each team's
+    expected record *given that it plays*.
+    """
     recs = swiss_labels(wins)
-    plays = df["Plays"] if "Plays" in df else 1.0
-    exp_w = sum(df[r] * int(r.split("-")[0]) for r in recs) / np.maximum(plays, 1e-9)
-    exp_l = sum(df[r] * int(r.split("-")[1]) for r in recs) / np.maximum(plays, 1e-9)
-    t = pd.DataFrame({"Team": df["Team"], "Expected W": exp_w, "Expected L": exp_l})
-    if "Plays" in df:
-        t = t[df["Plays"] > 0.999].copy()   # only teams guaranteed to be in this stage
+    has_plays = "Plays" in df
+    plays = df["Plays"].astype(float) if has_plays else pd.Series(1.0, index=df.index)
+    denom = np.maximum(plays, 1e-9)
+    exp_w = sum(df[r] * int(r.split("-")[0]) for r in recs) / denom
+    exp_l = sum(df[r] * int(r.split("-")[1]) for r in recs) / denom
+    t = pd.DataFrame({"Team": df["Team"], "Expected W": exp_w, "Expected L": exp_l, "_plays": plays})
+    n = n_teams or (16 if has_plays else len(t))
+    if has_plays:
+        t = t.sort_values(["_plays", "Expected W"], ascending=[False, False]).head(n)
     t = t.sort_values(["Expected W", "Expected L"], ascending=[False, True]).reset_index(drop=True)
-    n = len(t)
-    # slot sizes for the standard 16-team, 3-win Swiss; otherwise just show expectation
-    sizes = {16: [2, 3, 3, 3, 3, 2]}.get(n) if wins == 3 else None
+    sizes = _swiss_slot_sizes(len(t), wins)
+    by_team = df.set_index("Team")
     if sizes:
-        slots = [r for r, s in zip(recs, sizes) for _ in range(s)]
+        slots = [r for r, sz in zip(recs, sizes) for _ in range(sz)]
         t.insert(0, "Most likely record", slots)
         t["Chance of that record"] = [
-            float(df.set_index("Team").loc[name, rec]) for name, rec in zip(t["Team"], slots)
+            float(by_team.loc[name, rec]) / max(float(by_team.loc[name, "Plays"]) if has_plays else 1.0, 1e-9)
+            for name, rec in zip(t["Team"], slots)
         ]
-    return t
+    if has_plays:
+        t.insert(2, "Chance to play", t["_plays"])
+    return t.drop(columns=["_plays"])
 
 
 # =============================================================================
@@ -397,9 +482,11 @@ class ManualCtx(Ctx):
         return (w, b if w == a else a)
 
 
-def manual_walk(event, ratings, scale, bo_temp, pair_rules, forced, stage_temp=None, stage_bonus=None):
+def manual_walk(event, ratings, scale, bo_temp, pair_rules, forced, stage_temp=None, stage_bonus=None,
+                team_temp=None):
     """Returns (matches, done, final_placement or None)."""
-    ctx = ManualCtx(list(ratings), random.Random(0), scale, bo_temp, pair_rules, forced, stage_temp, stage_bonus)
+    ctx = ManualCtx(list(ratings), random.Random(0), scale, bo_temp, pair_rules, forced, stage_temp, stage_bonus,
+                    team_temp)
     place = {}
 
     def rec(stage, team, label):

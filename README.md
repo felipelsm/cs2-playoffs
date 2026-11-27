@@ -26,12 +26,27 @@ The first launch downloads the VRS data and back-tests the model (about 10-60 s)
 1. **Tournament box**: pick a preset (PGL Major Singapore 2026 is built in) or **Custom…**. Click **Tournaments…** to browse upcoming events and search past ones on HLTV.
 2. **Bracket tabs** (one per stage): click a team to make it win, click again to clear. The next round's pairings appear once a round is fully picked, using the real rules. Orange border = not picked yet.
 3. **Favorites win round / Random round / Random rest / Undo round / Clear picks** fill or reset picks quickly.
-4. **Right panel** updates live after every pick (2,000 sims). Hit **Run Monte Carlo** for a bigger run.
+4. **Run Monte Carlo** fills the right panel. Simulations only run when you press it; after you change picks or settings the progress bar says *Outdated*. **Pause/Resume** and **Stop** work while it runs, and the bar says *Complete* when it's done. Simulations run in separate worker processes (one per CPU core, minus one), so the window stays responsive and runs use all your cores.
    - *Stage odds*: per-stage probabilities plus the expected Swiss table
    - *Placements*: expected outcome (most likely finishing order) and the chance of every place
    - *Team*: everything for one team, plus its auto parameters. Double-click a team in any table to jump here.
 5. **Format & teams…**: change format, add/remove teams, reorder seeds (default is VRS order, Valve's rule).
 6. **Model & chaos…**: see every team's auto parameters, add manual adjustments, override weights, set temperatures, add matchup rules ("A always beats B" or a custom temperature for one matchup).
+
+## Optimize the parameters on past events
+
+**Model & chaos… → Weights → Optimize with backtests…** loads the last X past events from HLTV (filter by type and prize) and tunes the weights, map scale and temperatures so the model gives the real winners the highest possible chances. It learns from the older ~70% of events and is scored on the newest ~30% it never saw, so you can see if it really helps before clicking **Apply**. With "make these the defaults" checked, the values become the starting point for every tournament (saved in `~/.config/cs2sim/default_weights.json`; *Forget optimized defaults* removes them). Use 20+ events for stable results; the per-tournament uncertainty isn't tuned, because single matches can't measure it.
+
+Scores are match scores: 100 × (1 − Brier / 0.25), where Brier is the average of (1 − chance given to the real winner)². 0 = coin flip, 100 = perfect.
+
+## Troubleshooting
+
+Errors, failed HLTV requests and HLTV check prompts are written to `~/.cache/cs2sim/app.log`. If something misbehaves, that file says what happened.
+
+## Saved settings
+
+Everything you change for a tournament is saved automatically in `~/.config/cs2sim/tournaments/`:
+format and teams, seed order, manual adjustments, team temperatures, matchup rules, the weights and chaos values you changed, and your picks. The app also reopens the last tournament you had open. Weights you never touched keep following the automatic calibration. To start a tournament fresh, delete its file in that folder.
 
 ## Past tournaments and accuracy
 

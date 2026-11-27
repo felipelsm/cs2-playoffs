@@ -85,7 +85,9 @@ class ResultsPanel(QTabWidget):
         self.stage_tbl = make_table()
         self.stage_tbl.cellDoubleClicked.connect(lambda r, c: self._open_team(self.stage_tbl, r))
         v.addWidget(self.stage_tbl, 3)
-        self.swiss_lbl = QLabel("Expected Swiss table (record slots filled by expected wins)")
+        self.swiss_lbl = QLabel("Expected Swiss table: record slots filled by expected wins. Later Major stages use "
+                                "the 16 teams most likely to get there, and their chances if they do.")
+        self.swiss_lbl.setWordWrap(True)
         self.swiss_lbl.setObjectName("muted")
         v.addWidget(self.swiss_lbl)
         self.swiss_tbl = make_table()
@@ -182,7 +184,7 @@ class ResultsPanel(QTabWidget):
             et = expected_swiss_table(df)
             if "Most likely record" in et:
                 fill_table(self.swiss_tbl, et.drop(columns=["Expected W", "Expected L"]),
-                           ["Chance of that record"])
+                           [c for c in ("Chance of that record", "Chance to play") if c in et])
                 self.swiss_tbl.show()
                 self.swiss_lbl.show()
                 return

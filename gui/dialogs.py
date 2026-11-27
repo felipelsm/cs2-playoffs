@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout,
     QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPushButton,
@@ -11,6 +12,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.model import Weights
+from core import store
 from core.session import FORMATS, TournamentConfig
 
 
@@ -268,8 +270,10 @@ CHAOS_FIELDS = [
 
 
 class ModelDialog(QDialog):
-    def __init__(self, session, parent=None, on_recalibrate=None):
+    def __init__(self, session, parent=None, on_recalibrate=None, run_job=None):
         super().__init__(parent)
+        self.run_job = run_job
+        self.wants_optimize = False
         self.setWindowTitle("Model, chaos & matchup rules")
         self.resize(1100, 640)
         self.s = session
@@ -280,8 +284,10 @@ class ModelDialog(QDialog):
 
         # --- team parameters
         w = QWidget(); tv = QVBoxLayout(w)
-        info = QLabel("Everything here is filled automatically from the data. Only the Manual column is yours: "
-                      "add or subtract points for news the data can't see (roster change, stand-in, visa issue).")
+        info = QLabel("Everything here is filled automatically from the data. The two blue columns are yours. "
+                      "Manual: add or subtract rating points for news the data can't see (roster change, stand-in). "
+                      "Team temp: chaos multiplier for every match this team plays (1 = normal, 1.5 = more upsets, "
+                      "0.8 = steadier). When both teams have one, they multiply.")
         info.setWordWrap(True); info.setObjectName("muted")
         tv.addWidget(info)
         self.param_tbl = QTableWidget()
@@ -310,6 +316,16 @@ class ModelDialog(QDialog):
         b2 = QPushButton("Re-run auto calibration"); b2.clicked.connect(self._recal); h.addWidget(b2)
         h.addStretch(1)
         fv.addLayout(h)
+        h2 = QHBoxLayout()
+        b3 = QPushButton("Optimize with backtests…"); b3.setObjectName("primary")
+        b3.setToolTip("Tune these parameters on real past events and check them on events they weren't tuned on")
+        b3.clicked.connect(self._optimize); b3.setEnabled(run_job is not None)
+        h2.addWidget(b3)
+        if store.load_defaults():
+            b4 = QPushButton("Forget optimized defaults"); b4.clicked.connect(self._forget_defaults)
+            h2.addWidget(b4)
+        h2.addStretch(1)
+        fv.addLayout(h2)
         fv.addStretch(1)
         tabs.addTab(w, "Weights")
 
@@ -358,20 +374,33 @@ class ModelDialog(QDialog):
         rows = sorted(self.s.breakdown.values(), key=lambda r: -r["Rating"])
         if not rows:
             return
-        cols = list(rows[0].keys())
+        keys = list(rows[0].keys())
+        cols = ["Team", "Manual", "Team temp"] + [k for k in keys if k not in ("Team", "Manual")]
         self.param_tbl.setColumnCount(len(cols))
         self.param_tbl.setRowCount(len(rows))
         self.param_tbl.setHorizontalHeaderLabels(cols)
         for r, row in enumerate(rows):
             for c, k in enumerate(cols):
-                it = QTableWidgetItem(str(row[k]))
-                if k != "Manual":
+                val = self.s.team_temp.get(row["Team"], 1.0) if k == "Team temp" else row[k]
+                it = QTableWidgetItem(f"{val:g}" if k == "Team temp" else str(val))
+                if k not in ("Manual", "Team temp"):
                     it.setFlags(it.flags() & ~Qt.ItemIsEditable)
                 else:
-                    it.setBackground(Qt.darkBlue)
+                    it.setBackground(QColor("#2c3f66"))
+                    it.setToolTip("Double-click to edit")
                 self.param_tbl.setItem(r, c, it)
         self.param_tbl.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         self.param_cols = cols
+
+    def _optimize(self):
+        """Keep what's on this page, close it, and let the main window open the Optimize window."""
+        self.wants_optimize = True
+        self._apply()
+
+    def _forget_defaults(self):
+        store.clear_defaults()
+        self.sender().setEnabled(False)
+        self.sender().setText("Optimized defaults removed (re-run calibration or restart to reset)")
 
     def _reset_auto(self):
         for key, sp in self.spins.items():
@@ -405,11 +434,11 @@ class ModelDialog(QDialog):
         self.rule_tbl.setCellWidget(row, 3, w)
 
     def _del_rule(self):
-        for r in sorted({i.row() for i in self.rule_tbl.selectedIndexes()}, reverse=True):
+        rows = sorted({i.row() for i in self.rule_tbl.selectedIndexes()}, reverse=True)
+        if not rows and self.rule_tbl.rowCount():
+            rows = [self.rule_tbl.currentRow() if self.rule_tbl.currentRow() >= 0 else self.rule_tbl.rowCount() - 1]
+        for r in rows:
             self.rule_tbl.removeRow(r)
-        if not self.rule_tbl.selectedIndexes() and self.rule_tbl.rowCount():
-            self.rule_tbl.removeRow(self.rule_tbl.currentRow() if self.rule_tbl.currentRow() >= 0
-                                    else self.rule_tbl.rowCount() - 1)
 
     def _apply(self):
         w = self.s.weights
@@ -419,9 +448,20 @@ class ModelDialog(QDialog):
         # manual adjustments
         if hasattr(self, "param_cols"):
             ci, mi = self.param_cols.index("Team"), self.param_cols.index("Manual")
+            ti = self.param_cols.index("Team temp")
             for r in range(self.param_tbl.rowCount()):
+                team = self.param_tbl.item(r, ci).text()
                 try:
-                    self.s.manual[self.param_tbl.item(r, ci).text()] = float(self.param_tbl.item(r, mi).text())
+                    self.s.manual[team] = float(self.param_tbl.item(r, mi).text())
+                except (ValueError, AttributeError):
+                    pass
+                try:
+                    t = float(self.param_tbl.item(r, ti).text())
+                    if 0.1 <= t <= 5:
+                        if abs(t - 1.0) < 1e-9:
+                            self.s.team_temp.pop(team, None)
+                        else:
+                            self.s.team_temp[team] = t
                 except (ValueError, AttributeError):
                     pass
         rules = []

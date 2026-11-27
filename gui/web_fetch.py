@@ -19,6 +19,7 @@ from PySide6.QtCore import QObject, QThread, QTimer, QUrl, Signal, Qt
 from PySide6.QtWidgets import QDialog, QLabel, QVBoxLayout
 
 from core.hltv import HLTVError
+from core.applog import log
 
 CHALLENGE_MARKERS = ("challenge-platform", "cf-chl", "cf_chl", "Just a moment", "Checking your browser",
                      "Verify you are human")
@@ -45,8 +46,12 @@ class WebFetcher(QObject):
         self.page = QWebEnginePage(self.profile, self)
         self.view = QWebEngineView()
         self.view.setPage(self.page)
-        self.dialog = QDialog(parent_widget)
-        self.dialog.setWindowTitle("HLTV check")
+        # Its own top-level window (no parent) that blocks the rest of the app while shown. This way it
+        # always gets the clicks, even if another dialog (Optimize, Tournaments...) is open, and it
+        # never re-stacks the main window.
+        self.dialog = QDialog(None)
+        self.dialog.setWindowModality(Qt.ApplicationModal)
+        self.dialog.setWindowTitle("HLTV check: click the box")
         self.dialog.resize(900, 680)
         lay = QVBoxLayout(self.dialog)
         msg = QLabel("HLTV (Cloudflare) wants to make sure you're human. If you see a checkbox, click it. "
@@ -100,10 +105,12 @@ class WebFetcher(QObject):
         head = (content or "")[:20000]
         challenged = any(m in head for m in CHALLENGE_MARKERS)
         if challenged:
-            if elapsed > 6 and not cur["shown"]:
+            if elapsed > 4 and not cur["shown"]:
                 cur["shown"] = True
+                log(f"HLTV check shown for {cur['url']}")
                 self.dialog.show()
                 self.dialog.raise_()
+                self.dialog.activateWindow()
             if elapsed > 180:
                 self._finish(err="Couldn't get past HLTV's Cloudflare check.")
             return
@@ -118,6 +125,8 @@ class WebFetcher(QObject):
 
     def _finish(self, html=None, err=None):
         cur, self._cur = self._cur, None
+        if err:
+            log(f"HLTV fetch failed: {cur['url'] if cur else '?'}: {err}")
         self.timer.stop()
         if self.dialog.isVisible():
             self.dialog.hide()

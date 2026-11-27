@@ -109,6 +109,7 @@ class Event:
     teams_count: str = ""
     featured: bool = False
     past: bool = False
+    etype: str = ""         # HLTV's event type text: "Online", "Intl. LAN", "Major", "Reg. LAN", "Local LAN"...
 
 
 def parse_event_list(html: str, past: bool = False) -> list[Event]:
@@ -132,13 +133,56 @@ def parse_event_list(html: str, past: bool = False) -> list[Event]:
         vals = [td.get_text(" ", strip=True) for td in a.select(".col-value")]
         prize = next((v for v in vals if "$" in v), "")
         teams = next((v for v in vals if re.fullmatch(r"\d+\+?", v)), "")
+        etype = next((v for v in vals + [td.get_text(" ", strip=True) for td in a.select("td")]
+                      if _etype_key(v)), "")
         events[eid] = Event(
             id=eid, name=name, url=BASE + a["href"],
             start=dates[0] if dates else "", end=dates[-1] if dates else "",
             location=loc_el.get_text(" ", strip=True) if loc_el else "",
-            prize=prize, teams_count=teams, featured="big-event" in classes, past=past,
+            prize=prize, teams_count=teams, featured="big-event" in classes, past=past, etype=etype,
         )
     return list(events.values())
+
+
+# ---- event type & prize, checked on our side (HLTV doesn't always apply its URL filters) ----
+_TYPE_WORDS = {"major": "MAJOR", "intl. lan": "INTLLAN", "international lan": "INTLLAN", "reg. lan": "REGIONALLAN",
+               "regional lan": "REGIONALLAN", "local lan": "LOCALLAN", "online": "ONLINE", "lan": "INTLLAN"}
+
+
+def _etype_key(text: str) -> str:
+    t = (text or "").strip().lower()
+    return _TYPE_WORDS.get(t, "")
+
+
+def prize_value(e: "Event") -> int | None:
+    m = re.search(r"\$\s*([\d,\.]+)\s*([kKmM]?)", e.prize or "")
+    if not m:
+        return None
+    try:
+        v = float(m.group(1).replace(",", ""))
+    except ValueError:
+        return None
+    mult = {"k": 1e3, "m": 1e6}.get(m.group(2).lower(), 1)
+    return int(v * mult)
+
+
+def event_matches_filter(e: "Event", kind: str, prize_min: int) -> bool:
+    allowed = ARCHIVE_TYPES.get(kind, [])
+    if allowed:
+        key = _etype_key(e.etype)
+        if key:
+            if key not in allowed:
+                return False
+        else:
+            # type unknown: never let obvious online events through a LAN filter
+            text = f"{e.location} {e.name}".lower()
+            if "online" in text:
+                return False
+    if prize_min:
+        v = prize_value(e)
+        if v is None or v < prize_min:
+            return False
+    return True
 
 
 def upcoming_events(limit: int = 60) -> list[Event]:
@@ -160,11 +204,16 @@ ARCHIVE_TYPES = {
 
 
 def archive_events(start: str, end: str, kind: str = "International LANs", prize_min: int = 0,
-                   pages: int = 2) -> list[Event]:
-    """Past events between two dates (YYYY-MM-DD), newest first."""
+                   pages: int | None = None, want: int | None = None, progress=None) -> list[Event]:
+    """
+    Past events between two dates (YYYY-MM-DD), newest first.
+    Keeps reading HLTV's archive (50 events per page) until it runs out,
+    `pages` pages have been read, or `want` events have been found.
+    """
     out: list[Event] = []
     seen = set()
-    for page in range(pages):
+    max_pages = pages or 60            # safety cap: 3,000 events
+    for page in range(max_pages):
         q = f"/events/archive?startDate={start}&endDate={end}"
         for t in ARCHIVE_TYPES.get(kind, []):
             q += f"&eventType={t}"
@@ -178,8 +227,10 @@ def archive_events(start: str, end: str, kind: str = "International LANs", prize
             break
         for e in new:
             seen.add(e.id)
-        out += new
-        if len(evs) < 50:
+        out += [e for e in new if event_matches_filter(e, kind, prize_min)]
+        if progress:
+            progress(f"Loaded {len(out)} events from HLTV's archive…")
+        if len(evs) < 50 or (want and len(out) >= want):
             break
     today = dt.date.today().isoformat()
     out = [e for e in out if not e.end or e.end < today]
